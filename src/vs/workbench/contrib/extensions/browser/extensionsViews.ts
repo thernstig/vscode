@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { localize } from '../../../../nls.js';
-import { Disposable, DisposableStore, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { Event, Emitter } from '../../../../base/common/event.js';
 import { isCancellationError, getErrorMessage, CancellationError } from '../../../../base/common/errors.js';
 import { PagedModel, IPagedModel, DelayedPagedModel, IPager } from '../../../../base/common/paging.js';
@@ -28,7 +28,7 @@ import { IConfigurationService } from '../../../../platform/configuration/common
 import { INotificationService, Severity } from '../../../../platform/notification/common/notification.js';
 import { ViewPane, IViewPaneOptions, ViewPaneShowActions } from '../../../browser/parts/views/viewPane.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
-import { coalesce, distinct, range } from '../../../../base/common/arrays.js';
+import { coalesce, distinct, equals, range } from '../../../../base/common/arrays.js';
 import { alert } from '../../../../base/browser/ui/aria/aria.js';
 import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { ActionRunner } from '../../../../base/common/actions.js';
@@ -342,20 +342,29 @@ export class ExtensionsListView extends AbstractExtensionsListView<IExtension> {
 		const onDidChangeModel = disposables.add(new Emitter<IPagedModel<IExtension>>());
 
 		if (canIncludeInstalledExtensions) {
-			let isDisposed: boolean = false;
-			disposables.add(toDisposable(() => isDisposed = true));
-			disposables.add(Event.debounce(Event.any(
+			const onDidChange = Event.any(
 				Event.filter(this.extensionsWorkbenchService.onChange, e => e?.state === ExtensionState.Installed),
 				this.extensionService.onDidChangeExtensions
-			), () => undefined)(async () => {
+			);
+
+			// A restored view can sort before running locations are known. Re-sort once on
+			// registration, but keep existing rows in place for subsequent installs and removals.
+			const onDidRegister = options.sortBy === undefined && /@installed/i.test(query.value)
+				? Event.once(this.extensionService.onDidRegisterExtensions)
+				: Event.None;
+			disposables.add(Event.debounce(Event.any(
+				Event.map(onDidChange, () => false),
+				Event.map(onDidRegister, () => true)
+			), (resort, didRegister) => resort || didRegister)(async resort => {
 				const local = this.options.server ? this.extensionsWorkbenchService.installed.filter(e => e.server === this.options.server) : this.extensionsWorkbenchService.local;
 				const { extensions: newExtensions } = await this.filterLocal(local, this.extensionService.extensions, query, options);
-				if (!isDisposed) {
-					const mergedExtensions = this.mergeAddedExtensions(extensions, newExtensions);
-					if (mergedExtensions) {
-						extensions = mergedExtensions;
-						onDidChangeModel.fire(new PagedModel(extensions));
-					}
+				if (disposables.isDisposed || (resort && equals(extensions, newExtensions))) {
+					return;
+				}
+				const updatedExtensions = resort ? newExtensions : this.mergeAddedExtensions(extensions, newExtensions);
+				if (updatedExtensions) {
+					extensions = updatedExtensions;
+					onDidChangeModel.fire(new PagedModel(extensions));
 				}
 			}));
 		}
